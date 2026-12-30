@@ -1,0 +1,15 @@
+comparison,delta_f1,networks_won,networks_lost,n_networks,p_value
+Proposed GCN vs. E-GraphSAGE,-0.001697492213679666,4,4,8,0.9453125
+Proposed GCN vs. GAT,0.017745325881150492,5,3,8,0.25
+Proposed GCN vs. Graph-Free MLP,-0.00045727773432797936,4,4,8,1.0
+Proposed GCN vs. Random Forest,0.01409726626928512,3,4,8,0.6875
+Proposed GCN vs. Random Forest (edge-only),0.07987130363722554,8,0,8,0.0078125
+Proposed GCN vs. XGBoost (HistGB fallback),0.013505867027522503,6,2,8,0.3125
+Proposed GCN vs. XGBoost (HistGB fallback) (edge-only),0.075123668500961,8,0,8,0.0078125
+E-GraphSAGE vs. GAT,0.019442818094830158,6,2,8,0.1484375
+E-GraphSAGE vs. Graph-Free MLP,0.0012402144793516867,4,4,8,0.84375
+E-GraphSAGE vs. Proposed GCN,0.001697492213679666,4,4,8,0.9453125
+E-GraphSAGE vs. Random Forest,0.015794758482964785,5,3,8,0.3828125
+E-GraphSAGE vs. Random Forest (edge-only),0.0815687958509052,8,0,8,0.0078125
+E-GraphSAGE vs. XGBoost (HistGB fallback),0.015203359241202169,5,3,8,0.3828125
+E-GraphSAGE vs. XGBoost (HistGB fallback) (edge-only),0.07682116071464067,8,0,8,0.0078125

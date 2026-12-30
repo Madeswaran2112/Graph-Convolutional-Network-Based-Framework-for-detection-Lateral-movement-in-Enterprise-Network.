@@ -219,7 +219,7 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
       <span class="chip">Attack path <b class="mono">WS07 → WS09 → FS1 → DC1</b></span>
       <span class="chip">Input <b>NetFlow</b></span>
       <span class="chip">Model <b>2-layer GCN</b></span>
-      <span class="chip">F1-score <b>0.900</b> (synthetic test)</span>
+      <span class="chip">F1-score <b>0.955</b> (synthetic test)</span>
     </div>
   </header>
 
@@ -348,34 +348,36 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
 
   <section>
     <h2>Results</h2>
-    <p class="lead">Average of 10 training runs on a synthetic enterprise network: 7,332 flows, 132 of them attacks (1.8%), across 5 attack types. The test part has 1,437 flows and only 30 attacks, so small gaps between models are not reliable.</p>
+    <p class="lead">Tested on 8 different simulated company networks: 12,878 test connections, 240 of them attacks, across 5 attack types. Scores are averages over the 8 networks.</p>
     <div class="stats">
-      <div class="stat"><div class="v">0.900</div><div class="k">F1-score</div><p>Overall detection quality of the GCN.</p></div>
-      <div class="stat"><div class="v">1.000</div><div class="k">Precision</div><p>No false alarms on this test set.</p></div>
-      <div class="stat"><div class="v">0.820</div><div class="k">Recall</div><p>Share of attack flows it catches. It misses about 18%.</p></div>
-      <div class="stat"><div class="v">1.000</div><div class="k">PR-AUC</div><p>It ranks attacks above normal traffic almost perfectly. The misses come mostly from a strict alert cutoff.</p></div>
+      <div class="stat"><div class="v">0.955</div><div class="k">F1-score</div><p>Overall detection quality of the GCN.</p></div>
+      <div class="stat"><div class="v">0.951</div><div class="k">Precision</div><p>About 1 in 20 alerts is a false alarm.</p></div>
+      <div class="stat"><div class="v">0.963</div><div class="k">Recall</div><p>Share of attack connections it catches.</p></div>
+      <div class="stat"><div class="v">0.917</div><div class="k">Worst network</div><p>Its lowest F1-score on any of the 8 networks.</p></div>
     </div>
 
     <div class="bars" style="margin-top:14px">
-      <h3>Does the graph help? Synthetic lateral movement (F1-score)</h3>
-      <div class="bar-row"><span>E-GraphSAGE</span><div class="bar"><i style="width:98.9%;background:var(--muted)"></i></div><span class="mono">0.989</span></div>
-      <div class="bar-row"><span>GAT</span><div class="bar"><i style="width:97.0%;background:var(--muted)"></i></div><span class="mono">0.970</span></div>
-      <div class="bar-row"><span>HistGB</span><div class="bar"><i style="width:96.4%;background:var(--muted)"></i></div><span class="mono">0.964</span></div>
-      <div class="bar-row"><span>Random Forest</span><div class="bar"><i style="width:93.4%;background:var(--muted)"></i></div><span class="mono">0.934</span></div>
-      <div class="bar-row"><span>MLP (no graph)</span><div class="bar"><i style="width:91.7%;background:var(--muted)"></i></div><span class="mono">0.917</span></div>
-      <div class="bar-row"><span><b>GCN (this project)</b></span><div class="bar"><i style="width:90.0%;background:var(--accent)"></i></div><span class="mono"><b>0.900</b></span></div>
-      <p class="note">Every model gets the same host and connection features. Here the GCN has the lowest F1, and there is no clear evidence that its graph layers help.</p>
+      <h3>What helps? Simulated lateral movement (F1-score)</h3>
+      <div class="bar-row"><span>E-GraphSAGE</span><div class="bar"><i style="width:95.7%;background:var(--muted)"></i></div><span class="mono">0.957</span></div>
+      <div class="bar-row"><span>MLP (no graph)</span><div class="bar"><i style="width:95.6%;background:var(--muted)"></i></div><span class="mono">0.956</span></div>
+      <div class="bar-row"><span><b>GCN (this project)</b></span><div class="bar"><i style="width:95.5%;background:var(--accent)"></i></div><span class="mono"><b>0.955</b></span></div>
+      <div class="bar-row"><span>HistGB</span><div class="bar"><i style="width:94.2%;background:var(--muted)"></i></div><span class="mono">0.942</span></div>
+      <div class="bar-row"><span>Random Forest</span><div class="bar"><i style="width:94.1%;background:var(--muted)"></i></div><span class="mono">0.941</span></div>
+      <div class="bar-row"><span>GAT</span><div class="bar"><i style="width:93.8%;background:var(--muted)"></i></div><span class="mono">0.938</span></div>
+      <div class="bar-row"><span>HistGB, no host info</span><div class="bar"><i style="width:88.0%;background:var(--muted)"></i></div><span class="mono">0.880</span></div>
+      <div class="bar-row"><span>Random Forest, no host info</span><div class="bar"><i style="width:87.5%;background:var(--muted)"></i></div><span class="mono">0.875</span></div>
+      <p class="note"><b>Host behaviour is what helps</b>: how many computers a host contacts, or whether a connection is new. Adding it improved Random Forest and HistGB on all 8 networks. The GCN's graph layers added nothing measurable on top, and the top models are too close to call.</p>
     </div>
 
     <div class="bars" style="margin-top:14px">
-      <h3>Real traffic: NF-UNSW-NB15-v3, 20,000 flows (F1-score)</h3>
-      <div class="bar-row"><span>E-GraphSAGE</span><div class="bar"><i style="width:98.8%;background:var(--muted)"></i></div><span class="mono">0.988</span></div>
+      <h3>Public benchmark: NF-UNSW-NB15-v3, 20,000 flows (F1-score)</h3>
+      <div class="bar-row"><span>E-GraphSAGE</span><div class="bar"><i style="width:97.9%;background:var(--muted)"></i></div><span class="mono">0.979</span></div>
       <div class="bar-row"><span>Random Forest</span><div class="bar"><i style="width:96.9%;background:var(--muted)"></i></div><span class="mono">0.969</span></div>
-      <div class="bar-row"><span><b>GCN (this project)</b></span><div class="bar"><i style="width:95.1%;background:var(--accent)"></i></div><span class="mono"><b>0.951</b></span></div>
-      <div class="bar-row"><span>HistGB</span><div class="bar"><i style="width:94.4%;background:var(--muted)"></i></div><span class="mono">0.944</span></div>
-      <div class="bar-row"><span>GAT</span><div class="bar"><i style="width:92.9%;background:var(--muted)"></i></div><span class="mono">0.929</span></div>
+      <div class="bar-row"><span><b>GCN (this project)</b></span><div class="bar"><i style="width:95.0%;background:var(--accent)"></i></div><span class="mono"><b>0.950</b></span></div>
+      <div class="bar-row"><span>HistGB</span><div class="bar"><i style="width:94.3%;background:var(--muted)"></i></div><span class="mono">0.943</span></div>
+      <div class="bar-row"><span>GAT</span><div class="bar"><i style="width:93.0%;background:var(--muted)"></i></div><span class="mono">0.930</span></div>
       <div class="bar-row"><span>MLP (no graph)</span><div class="bar"><i style="width:90.5%;background:var(--muted)"></i></div><span class="mono">0.905</span></div>
-      <p class="note">Here the graph does help: the GCN beats the MLP in all 10 runs, but it does not beat Random Forest. This dataset has general attacks, not lateral movement. <b>E-GraphSAGE</b>, another graph model, scores highest on both datasets, so the <b>kind</b> of graph model matters.</p>
+      <p class="note">Here graph layers do help: the GCN beats the MLP in all 10 runs, and <b>E-GraphSAGE</b>, another graph model, scores highest. The GCN does not beat Random Forest. This dataset has general attacks, not lateral movement.</p>
     </div>
   </section>
 
@@ -383,7 +385,7 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
     <h2>Say it in 30 seconds</h2>
     <p class="lead">The viva version — one breath, no jargon pile-up.</p>
     <div class="script">
-      <blockquote>"Attackers rarely break straight into the main server. They enter one computer and <b>move sideways</b> through the network — that is lateral movement. Each single connection looks normal because they use admin tools, so my system converts <b>NetFlow traffic into a graph</b> every 60 seconds and uses a <b>2-layer Graph Convolutional Network</b> to judge each connection with its neighbours' context. On our synthetic test network it reached an <b>F1-score of 0.900</b> with no false alarms, but it missed about 18% of attacks. When we compared six models fairly, <b>E-GraphSAGE</b>, another graph model, did best, so our main finding is that graphs can help, but it depends on the data and the type of graph model."</blockquote>
+      <blockquote>"Attackers rarely break straight into the main server. They enter one computer and <b>move sideways</b> through the network — that is lateral movement. Each single connection looks normal because they use admin tools, so my system converts <b>NetFlow traffic into a graph</b> every 60 seconds and uses a <b>2-layer Graph Convolutional Network</b> to judge each connection with its neighbours' context. On 8 simulated networks it reached an <b>F1-score of 0.955</b>. When we compared six models fairly, the biggest gain came from <b>describing how each host behaves</b>, which helped the simpler models on every network. The graph layers themselves added little there, but they did help on a public benchmark of general attacks. So our main finding is <b>what helps, and when</b>, not that one model always wins."</blockquote>
     </div>
 
     <details>
@@ -396,11 +398,11 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
     </details>
     <details>
       <summary>Why a GCN specifically?</summary>
-      <p>Because the data <b>is</b> a graph: hosts and their connections. A GCN passes information between neighbouring nodes, so a connection's score includes context like "this host was just reached by a suspicious hop" — the chain signal we want to use. In our tests this helped on real traffic but not clearly on the synthetic network, and E-GraphSAGE, which also passes connection details between nodes, did better.</p>
+      <p>Because the data <b>is</b> a graph: hosts and their connections. A GCN passes information between neighbouring nodes, so a connection's score includes context like "this host was just reached by a suspicious hop" — the chain signal we want to use. In our tests this helped on a public benchmark of general attacks, but not measurably on simulated lateral movement, where host-behaviour features did most of the work.</p>
     </details>
     <details>
       <summary>What are the limitations?</summary>
-      <p>The lateral movement test uses one synthetic network with only 30 test attacks. The real dataset has no lateral movement, and all its attacks come from four addresses that send no normal traffic, which may make it easier. Attack types missing from training are harder to catch: in a single run, the model caught none of the 4 low-and-slow test flows when that type was left out. The next steps are more synthetic networks and a harder real dataset.</p>
+      <p>The lateral movement tests use simulated networks with scripted attacks, so they do not prove performance on real intrusions. The public benchmark was generated in a lab and has no lateral movement, and all its attacks come from four addresses that send no normal traffic, which may make it easier. In early tests, attack types missing from training were much harder to catch. The next step is a harder public dataset.</p>
     </details>
   </section>
 
@@ -455,14 +457,14 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
   </div>
   <div class="slide">
     <span class="kicker">Results</span>
-    <h2>No false alarms, but it misses about 18% of attacks.</h2>
+    <h2>Host behaviour matters more than the model.</h2>
     <div class="nums">
-      <div class="num"><div class="v">0.900</div><div class="k">F1-score</div></div>
-      <div class="num"><div class="v">1.000</div><div class="k">Precision</div></div>
-      <div class="num"><div class="v">0.820</div><div class="k">Recall</div></div>
-      <div class="num"><div class="v">1.000</div><div class="k">PR-AUC</div></div>
+      <div class="num"><div class="v">0.955</div><div class="k">GCN F1-score</div></div>
+      <div class="num"><div class="v">0.956</div><div class="k">MLP, no graph</div></div>
+      <div class="num"><div class="v">0.941</div><div class="k">Random Forest</div></div>
+      <div class="num"><div class="v">0.875</div><div class="k">Random Forest, no host info</div></div>
     </div>
-    <p style="margin-top:18px">Synthetic test, average of 10 runs. With the same features, Random Forest scored <b>0.934</b>, the MLP <b>0.917</b> and E-GraphSAGE <b>0.989</b>. Graphs can help, but the type of graph model matters.</p>
+    <p style="margin-top:18px">Average over 8 simulated networks. Host information helped the simpler models on <b>every network</b>. Graph layers helped on a public benchmark of general attacks, but not measurably here.</p>
   </div>
 
   <div class="pres-nav">

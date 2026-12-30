@@ -180,6 +180,8 @@ class PipelineConfig:
     alert_budget_per_hour: float = 10.0
     seed: int = 42
     n_seeds: int = 10
+    n_networks: int = 1  # synthetic only: >1 compares models across several generated networks
+    attack_jitter: float = 0.0
     force_cpu: bool = False
     jobs: int = 1  # parallel worker processes for the multi-seed ablation suite
 
@@ -361,23 +363,34 @@ def _parse_tcp_flags_series(df: pd.DataFrame, col_map: Dict[str, str]) -> np.nda
 
 
 def generate_synthetic_enterprise_netflow(
-    seed: int = 42, duration_sec: float = 21600.0
+    seed: int = 42,
+    duration_sec: float = 21600.0,
+    n_ws: int = 12,
+    n_file: int = 2,
+    n_db: int = 2,
+    n_ext: int = 24,
+    n_benign: int = 7200,
+    attack_jitter: float = 0.0,
 ) -> Tuple[pd.DataFrame, Dict[str, str]]:
     """Generate controlled synthetic enterprise NetFlow telemetry (Topology A, 5 attack scenarios).
 
     Mirrors Section 7.1 / Table 8 of the manuscript:
     - 18 internal hosts (12 workstations, 1 admin WS, 2 file servers, 2 DB servers, 1 web server, 1 DC)
     - Benign traffic + 5 scripted lateral movement scenarios (S1..S5)
+    The host counts and `n_benign` change the network itself; `seed` alone only redraws its traffic.
+    S2-S5 use fixed byte, packet, and duration values. `attack_jitter` > 0 multiplies those of every
+    attack flow by log-normal noise with that sigma, so a model cannot simply memorise them.
     Returns (normalized_df, role_map).
     """
     rng = np.random.default_rng(seed)
-    ws_hosts = [f"10.0.1.{i}" for i in range(10, 22)]  # 12 workstations (index 0 = admin ws)
+    jitter_rng = np.random.default_rng([seed, 7])
+    ws_hosts = [f"10.0.1.{i}" for i in range(10, 10 + n_ws)]  # workstations (index 0 = admin ws)
     admin_ws = ws_hosts[0]
-    file_srvs = ["10.0.2.10", "10.0.2.11"]
-    db_srvs = ["10.0.2.20", "10.0.2.21"]
+    file_srvs = [f"10.0.2.{10 + i}" for i in range(n_file)]
+    db_srvs = [f"10.0.2.{20 + i}" for i in range(n_db)]
     web_srv = ["10.0.2.30"]
     dc_host = "10.0.2.5"
-    ext_peers = [f"198.51.100.{i}" for i in range(1, 25)]
+    ext_peers = [f"198.51.100.{i}" for i in range(1, 1 + n_ext)]
 
     role_map: Dict[str, str] = {}
     for h in ws_hosts:
@@ -405,6 +418,10 @@ def generate_synthetic_enterprise_netflow(
         label: int,
         attack: str,
     ) -> None:
+        if label == 1 and attack_jitter > 0:
+            k = np.exp(jitter_rng.normal(0.0, attack_jitter, size=5))
+            dur, in_b, out_b = dur * k[0], in_b * k[1], out_b * k[2]
+            in_p, out_p = round(in_p * k[3]), round(out_p * k[4])
         rows.append(
             (
                 float(max(0.0, min(t, duration_sec - 0.1))),
@@ -423,8 +440,7 @@ def generate_synthetic_enterprise_netflow(
             )
         )
 
-    # 1. Benign background (~7,200 flows over 6h)
-    n_benign = 7200
+    # 1. Benign background
     benign_times = rng.uniform(0.0, duration_sec, size=n_benign)
     for t in benign_times:
         r = rng.random()
@@ -456,7 +472,7 @@ def generate_synthetic_enterprise_netflow(
             )
         elif r < 0.92:
             # Routine DC <-> workstations & servers (Kerberos/DNS/scheduled admin)
-            peer = (ws_hosts + file_srvs + db_srvs)[int(rng.integers(0, len(ws_hosts) + 4))]
+            peer = (ws_hosts + file_srvs + db_srvs)[int(rng.integers(0, len(ws_hosts) + len(file_srvs) + len(db_srvs)))]
             if rng.random() < 0.7:
                 add_flow(t, peer, dc_host, 88, 6, 0.25, 950.0, 1400.0, 4.0, 5.0, 27, 0, "Benign")
             else:
@@ -464,7 +480,7 @@ def generate_synthetic_enterprise_netflow(
         elif r < 0.97:
             # Legitimate interactive admin & helpdesk RDP + jump host
             if rng.random() < 0.65:
-                tgt = (file_srvs + db_srvs + web_srv)[int(rng.integers(0, 5))]
+                tgt = (file_srvs + db_srvs + web_srv)[int(rng.integers(0, len(file_srvs) + len(db_srvs) + 1))]
                 port = int(rng.choice([22, 3389, 5985]))
                 add_flow(
                     t, admin_ws, tgt, port, 6,
@@ -498,7 +514,7 @@ def generate_synthetic_enterprise_netflow(
         for _ in range(n1):
             t0 = rng.uniform(t_lo, t_hi - 30)
             ws = ws_hosts[int(rng.integers(1, len(ws_hosts)))]
-            srv = (file_srvs + db_srvs)[int(rng.integers(0, 4))]
+            srv = (file_srvs + db_srvs)[int(rng.integers(0, len(file_srvs) + len(db_srvs)))]
             for k in range(3):
                 add_flow(t0 + k * 2.5, ws, srv, 445, 6, rng.uniform(0.3, 2.5), rng.uniform(1200, 9000), rng.uniform(800, 6000), rng.integers(6, 20), rng.integers(5, 18), 27, 1, "S1_SMB_SingleHop")
 
@@ -560,6 +576,21 @@ def generate_synthetic_enterprise_netflow(
     return df, role_map
 
 
+def synthetic_network_layout(index: int, seed: int) -> Dict[str, int]:
+    """Layout of synthetic network `index`: 0 is the original testbed, the rest are drawn at random."""
+    if index == 0:
+        return {"seed": seed, "n_ws": 12, "n_file": 2, "n_db": 2, "n_ext": 24, "n_benign": 7200}
+    r = np.random.default_rng([seed, index])
+    return {
+        "seed": seed + index,
+        "n_ws": int(r.integers(10, 31)),
+        "n_file": int(r.integers(1, 5)),
+        "n_db": int(r.integers(1, 5)),
+        "n_ext": int(r.integers(16, 61)),
+        "n_benign": int(r.integers(5000, 10001)),
+    }
+
+
 def load_and_normalize_netflow(
     mode: str,
     primary_path: Optional[str],
@@ -569,7 +600,7 @@ def load_and_normalize_netflow(
 ) -> Tuple[pd.DataFrame, Optional[Dict[str, str]]]:
     """Load NetFlow records and normalize to canonical schema sorted chronologically."""
     if mode == "synthetic":
-        df_syn, role_map = generate_synthetic_enterprise_netflow(seed=cfg.seed)
+        df_syn, role_map = generate_synthetic_enterprise_netflow(seed=cfg.seed, attack_jitter=cfg.attack_jitter)
         logger.info(
             "Generated synthetic enterprise NetFlow: %d flows (%d malicious, %.2f%%)",
             len(df_syn),
@@ -1587,8 +1618,14 @@ def calibrate_thresholds(
     val_y: np.ndarray,
     val_hours: float,
     alert_budget_per_hour: float,
+    midpoint: bool = True,
 ) -> Tuple[float, float]:
-    """Calibrate F1-maximising threshold and alert-budget threshold strictly on validation split."""
+    """Calibrate F1-maximising threshold and alert-budget threshold strictly on validation split.
+
+    The F1 threshold sits halfway between the lowest alerted validation score and the next score
+    below it. This leaves validation decisions unchanged but avoids a cutoff at the very edge.
+    `midpoint=False` gives the earlier edge cutoff.
+    """
     if len(val_probs) == 0 or np.sum(val_y == 1) == 0:
         return 0.5, 0.5
 
@@ -1603,6 +1640,9 @@ def calibrate_thresholds(
             theta_f1 = float(ths[int(np.argmax(f1s))])
     else:
         theta_f1 = 0.5
+    below = val_probs[val_probs < theta_f1]
+    if midpoint and len(below) > 0:
+        theta_f1 = (theta_f1 + float(np.max(below))) / 2.0
 
     # Alert-budget calibration: lowest threshold keeping benign validation alerts/hour <= budget
     eff_hours = max(val_hours, 1e-3)
@@ -1695,10 +1735,15 @@ def evaluate_flow_level(
     th_f1, th_b = calibrate_thresholds(val_p, y_val, val_hours, alert_budget)
     th_w, _ = calibrate_thresholds(val_w, y_val_w, val_hours, alert_budget)
     win = compute_classification_metrics(y_test_w, test_w, th_w, test_hours)
+    th_edge, _ = calibrate_thresholds(val_p, y_val, val_hours, alert_budget, midpoint=False)
+    edge = compute_classification_metrics(y_test, test_p, th_edge, test_hours)
+    val_m = compute_classification_metrics(y_val, val_p, th_f1, val_hours)
     return {
         "f1_calibrated": compute_classification_metrics(y_test, test_p, th_f1, test_hours),
         "budget_calibrated": compute_classification_metrics(y_test, test_p, th_b, test_hours),
         "window_level": {"f1": win["f1"], "pr_auc": win["pr_auc"]},
+        "edge_cutoff": {"f1": edge["f1"], "recall": edge["recall"], "fpr_pct": edge["fpr_pct"]},
+        "val_score": (val_m["f1"], val_m["pr_auc"]),
         "test_probs": test_p,
         "y_test": y_test,
         "theta_f1": th_f1,
@@ -1834,7 +1879,7 @@ def run_multiseed_benchmark(
     model_seed_prauc: Dict[str, List[float]] = defaultdict(list)
     last_probs_by_model: Dict[str, np.ndarray] = {}
     best_gcn_artifact: Dict[str, Any] = {}
-    best_gcn_f1 = -1.0
+    best_gcn_val = (-1.0, -1.0)
 
     neural_names = ["Proposed GCN", "Graph-Free MLP", "GAT", "E-GraphSAGE"]
     y_val_np = torch.cat([d.flow_y for d in val_list]).numpy()
@@ -1866,6 +1911,7 @@ def run_multiseed_benchmark(
                     **{f"f1cal_{k}": v for k, v in m_f1.items()},
                     **{f"budget_{k}": v for k, v in m_bd.items()},
                     **{f"winlevel_{k}": v for k, v in res["window_level"].items()},
+                    **{f"edgecut_{k}": v for k, v in res["edge_cutoff"].items()},
                 }
             )
 
@@ -1889,10 +1935,11 @@ def run_multiseed_benchmark(
                     **{f"f1cal_{k}": v for k, v in m_f1.items()},
                     **{f"budget_{k}": v for k, v in m_bd.items()},
                     **{f"winlevel_{k}": v for k, v in res["window_level"].items()},
+                    **{f"edgecut_{k}": v for k, v in res["edge_cutoff"].items()},
                 }
             )
-            if mname == "Proposed GCN" and m_f1["f1"] > best_gcn_f1:
-                best_gcn_f1 = m_f1["f1"]
+            if mname == "Proposed GCN" and res["val_score"] > best_gcn_val:  # validation F1, then PR-AUC
+                best_gcn_val = res["val_score"]
                 best_gcn_artifact = {
                     "model_state_dict": {k: v.cpu() for k, v in net.state_dict().items()},
                     "seed": s,
@@ -1921,6 +1968,7 @@ def run_multiseed_benchmark(
         "budget_false_alerts_per_hr",
         "winlevel_f1",
         "winlevel_pr_auc",
+        "edgecut_f1",
     ]
     for mname in df_seeds["model"].unique():
         sub = df_seeds[df_seeds["model"] == mname]
@@ -3102,8 +3150,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> PipelineConfig:
     parser.add_argument("--alert-budget", type=float, default=10.0, help="Target benign false alerts/hour")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n-seeds", type=int, default=10)
+    parser.add_argument("--n-networks", type=int, default=1, help="With --synthetic: compare models across K different networks")
+    parser.add_argument("--attack-jitter", type=float, default=0.0, help="With --synthetic: log-normal spread of attack flow sizes and durations")
     parser.add_argument("--force-cpu", action="store_true")
-    parser.add_argument("--jobs", type=int, default=1, help="Parallel worker processes for multi-seed ablations")
+    parser.add_argument("--jobs", type=int, default=1, help="Parallel worker processes for ablations and multi-network runs")
     parser.add_argument("--max-scale-nodes", type=int, default=50000)
     parser.add_argument("--skip-ablations", action="store_true")
     parser.add_argument("--skip-loao", action="store_true")
@@ -3130,6 +3180,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> PipelineConfig:
         alert_budget_per_hour=args.alert_budget,
         seed=args.seed,
         n_seeds=args.n_seeds,
+        n_networks=args.n_networks,
+        attack_jitter=args.attack_jitter,
         force_cpu=args.force_cpu,
         jobs=max(1, args.jobs),
         max_scale_nodes=args.max_scale_nodes,
@@ -3141,11 +3193,79 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> PipelineConfig:
     )
 
 
+def _run_one_network(index: int, cfg: PipelineConfig, n_threads: int) -> Tuple[Dict[str, Any], pd.DataFrame]:
+    """Generate one synthetic network and run the multi-seed model comparison on it."""
+    torch.set_num_threads(n_threads)
+    logger = logging.getLogger(f"LateralMovementGCN.network{index}")
+    logger.addHandler(logging.NullHandler())
+    set_global_seed(cfg.seed + index)
+    layout = synthetic_network_layout(index, cfg.seed)
+    df, roles = generate_synthetic_enterprise_netflow(**layout, attack_jitter=cfg.attack_jitter)
+    df, ext_nodes = apply_external_aggregation(df, cfg.external_agg, logger)
+    bounds = compute_chronological_boundaries(
+        df["timestamp_s"].values, cfg.train_ratio, cfg.val_ratio, cfg.resolved_buffer_sec()
+    )
+    role_map = infer_host_roles_from_train(df[df["timestamp_s"] < bounds[0]], ext_nodes, roles)
+    snaps = build_sliding_window_snapshots(df, cfg, role_map, ext_nodes, *bounds, logger, max_windows_per_split=600)
+    _, _, scaled = fit_and_apply_scalers(snaps)
+    _, _, extras = run_multiseed_benchmark(scaled, snaps, cfg, get_device(cfg.force_cpu), logger)
+    info = {
+        "network": index, **layout, "flows": len(df),
+        "test_flows": len(extras["y_test"]), "test_attacks": int(extras["y_test"].sum()),
+    }
+    return info, extras["df_per_seed"].assign(network=index)
+
+
+def run_multi_network(cfg: PipelineConfig, out_dir: Path, logger: logging.Logger) -> None:
+    """Compare models across several synthetic networks, treating the network as the unit of evidence."""
+    logger.info("Comparing models on %d networks x %d seeds (attack jitter %.2f)", cfg.n_networks, cfg.n_seeds, cfg.attack_jitter)
+    infos, frames = [], []
+    results = Parallel(n_jobs=cfg.jobs, return_as="generator_unordered")(
+        delayed(_run_one_network)(i, cfg, 2 if cfg.jobs > 1 else torch.get_num_threads()) for i in range(cfg.n_networks)
+    )
+    for info, frame in results:
+        infos.append(info)
+        frames.append(frame)
+        logger.info("Network %d done (%d/%d): %s", info["network"], len(infos), cfg.n_networks, info)
+    df_seed = pd.concat(frames).sort_values(["network", "seed"], kind="mergesort")
+    df_net = df_seed.drop(columns="seed").groupby(["network", "model"], sort=False).mean().reset_index()
+
+    cols = ["f1cal_f1", "f1cal_precision", "f1cal_recall", "f1cal_pr_auc", "f1cal_fpr_pct", "edgecut_f1", "edgecut_recall"]
+    g = df_net.groupby("model")[cols]
+    summary = g.mean().add_suffix("_mean").join(g.std(ddof=1).add_suffix("_sd_networks"))
+    f1 = df_net.pivot(index="network", columns="model", values="f1cal_f1")
+    summary["f1_worst_network"] = f1.min()
+    summary["networks_ranked_first"] = f1.eq(f1.max(axis=1), axis=0).sum()
+    summary = summary.sort_values("f1cal_f1_mean", ascending=False).reset_index()
+
+    rows = []
+    for ref in ("Proposed GCN", "E-GraphSAGE"):
+        for other in f1.columns.drop(ref):
+            d = (f1[ref] - f1[other]).values
+            testable = len(d) > 1 and bool(np.any(np.abs(d) > 1e-12))
+            rows.append({
+                "comparison": f"{ref} vs. {other}", "delta_f1": float(d.mean()),
+                "networks_won": int(np.sum(d > 1e-12)), "networks_lost": int(np.sum(d < -1e-12)), "n_networks": len(d),
+                "p_value": float(wilcoxon(d, zero_method="wilcox").pvalue) if testable else 1.0,
+            })
+    df_tests = pd.DataFrame(rows)
+    pd.DataFrame(infos).sort_values("network").to_csv(out_dir / "networks.csv", index=False)
+    df_seed.to_csv(out_dir / "network_comparison_per_seed.csv", index=False)
+    df_net.to_csv(out_dir / "network_comparison_per_network.csv", index=False)
+    summary.to_csv(out_dir / "network_comparison_summary.csv", index=False)
+    df_tests.to_csv(out_dir / "network_paired_tests.csv", index=False)
+    (out_dir / "config.json").write_text(json.dumps(asdict(cfg), indent=2), encoding="utf-8")
+    logger.info("Summary (mean over networks):\n%s", summary.round(3).to_string(index=False))
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     cfg = parse_args(argv)
     out_dir = Path(cfg.output_dir)
     logger = setup_logging(out_dir)
     set_global_seed(cfg.seed)
+    if cfg.synthetic and cfg.n_networks > 1:
+        run_multi_network(cfg, out_dir, logger)
+        return
     device = get_device(cfg.force_cpu)
     logger.info("Using device=%s | XGBoost native=%s", device, HAS_XGBOOST)
 
