@@ -111,11 +111,11 @@ st.markdown(
 def discover_result_bundles() -> Dict[str, Path]:
     """Locate experiment output folders containing checkpoints and CSV/JSON results."""
     candidates = [
-        APP_DIR / "outputs_unsw_subset",
-        APP_DIR / "outputs_synthetic_testbed",
+        APP_DIR / "outputs_unsw_fair_eval",
+        APP_DIR / "outputs_synthetic_fair_eval",
         APP_DIR / "outputs_lateral_movement",
-        Path.cwd() / "outputs_unsw_subset",
-        Path.cwd() / "outputs_synthetic_testbed",
+        Path.cwd() / "outputs_unsw_fair_eval",
+        Path.cwd() / "outputs_synthetic_fair_eval",
     ]
     found: Dict[str, Path] = {}
     for p in candidates:

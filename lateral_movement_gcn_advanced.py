@@ -45,6 +45,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 import warnings
 import zipfile
 
+from joblib import Parallel, delayed
 import matplotlib
 
 matplotlib.use("Agg")
@@ -52,6 +53,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from scipy.stats import binomtest, wilcoxon
+from sklearn.base import clone
 from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
 from sklearn.metrics import (
     average_precision_score,
@@ -179,6 +181,7 @@ class PipelineConfig:
     seed: int = 42
     n_seeds: int = 10
     force_cpu: bool = False
+    jobs: int = 1  # parallel worker processes for the multi-seed ablation suite
 
     run_ablations: bool = True
     run_loao: bool = True
@@ -1554,6 +1557,31 @@ def train_neural_model(
     return model
 
 
+def _flow_ids(snaps: Sequence[WindowSnapshot]) -> np.ndarray:
+    """Global flow index of every window edge, in the order predictions are concatenated."""
+    if not snaps:
+        return np.array([], dtype=np.int64)
+    return np.concatenate([s.flow_indices for s in snaps])
+
+
+def collapse_to_flows(
+    probs: np.ndarray, y: np.ndarray, flow_ids: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Score each unique flow once, using its peak score over all overlapping windows.
+
+    Matches incident aggregation: a flow is alerted if any window containing it alerts.
+    Output is ordered by flow index, so it aligns across models scored on the same snapshots.
+    """
+    if not (len(probs) == len(y) == len(flow_ids)):
+        raise ValueError(f"Misaligned inputs: probs={len(probs)}, y={len(y)}, flow_ids={len(flow_ids)}")
+    uniq, inv = np.unique(flow_ids, return_inverse=True)
+    p_out = np.full(len(uniq), -np.inf, dtype=np.float64)
+    np.maximum.at(p_out, inv, probs)
+    y_out = np.zeros(len(uniq), dtype=np.int64)
+    np.maximum.at(y_out, inv, y)
+    return p_out, y_out
+
+
 def calibrate_thresholds(
     val_probs: np.ndarray,
     val_y: np.ndarray,
@@ -1647,8 +1675,43 @@ def _snapshots_duration_hours(snaps: List[WindowSnapshot]) -> float:
 # ==============================================================================
 
 
+def evaluate_flow_level(
+    val_w: np.ndarray,
+    y_val_w: np.ndarray,
+    val_ids: np.ndarray,
+    test_w: np.ndarray,
+    y_test_w: np.ndarray,
+    test_ids: np.ndarray,
+    val_hours: float,
+    test_hours: float,
+    alert_budget: float,
+) -> Dict[str, Any]:
+    """Calibrate on unique validation flows and report on unique test flows.
+
+    Window-level F1 / PR-AUC (each flow counted once per window) are kept for comparison only.
+    """
+    val_p, y_val = collapse_to_flows(val_w, y_val_w, val_ids)
+    test_p, y_test = collapse_to_flows(test_w, y_test_w, test_ids)
+    th_f1, th_b = calibrate_thresholds(val_p, y_val, val_hours, alert_budget)
+    th_w, _ = calibrate_thresholds(val_w, y_val_w, val_hours, alert_budget)
+    win = compute_classification_metrics(y_test_w, test_w, th_w, test_hours)
+    return {
+        "f1_calibrated": compute_classification_metrics(y_test, test_p, th_f1, test_hours),
+        "budget_calibrated": compute_classification_metrics(y_test, test_p, th_b, test_hours),
+        "window_level": {"f1": win["f1"], "pr_auc": win["pr_auc"]},
+        "test_probs": test_p,
+        "y_test": y_test,
+        "theta_f1": th_f1,
+        "theta_budget": th_b,
+    }
+
+
 def _build_edge_tabular_xy(data_list: List[WindowGraphData]) -> Tuple[np.ndarray, np.ndarray]:
-    X = torch.cat([d.flow_edge_attr for d in data_list], dim=0).numpy()
+    """Same inputs as the graph-free MLP: [x_u || x_v || x_f] (edge features are the last columns)."""
+    X = torch.cat(
+        [torch.cat([d.x[d.flow_edge_index[0]], d.x[d.flow_edge_index[1]], d.flow_edge_attr], dim=1) for d in data_list],
+        dim=0,
+    ).numpy()
     y = torch.cat([d.flow_y for d in data_list], dim=0).numpy()
     return X, y
 
@@ -1661,8 +1724,10 @@ def fit_and_eval_tabular_baselines(
     test_hours: float,
     alert_budget: float,
     seed: int,
+    val_ids: np.ndarray,
+    test_ids: np.ndarray,
 ) -> Dict[str, Dict[str, Any]]:
-    """Train and evaluate Random Forest and XGBoost (or HistGB fallback) on flow edge features."""
+    """Train tabular baselines on host + edge features, plus edge-only variants for reference."""
     X_tr, y_tr = _build_edge_tabular_xy(train_list)
     X_va, y_va = _build_edge_tabular_xy(val_list)
     X_te, y_te = _build_edge_tabular_xy(test_list)
@@ -1701,20 +1766,17 @@ def fit_and_eval_tabular_baselines(
             random_state=seed,
         )
 
+    n_edge = train_list[0].flow_edge_attr.size(1)
     results: Dict[str, Dict[str, Any]] = {}
-    for name, clf in models.items():
-        clf.fit(X_tr, y_tr)
-        val_p = clf.predict_proba(X_va)[:, 1]
-        test_p = clf.predict_proba(X_te)[:, 1]
-        th_f1, th_b = calibrate_thresholds(val_p, y_va, val_hours, alert_budget)
-        results[name] = {
-            "f1_calibrated": compute_classification_metrics(y_te, test_p, th_f1, test_hours),
-            "budget_calibrated": compute_classification_metrics(y_te, test_p, th_b, test_hours),
-            "test_probs": test_p,
-            "val_probs": val_p,
-            "theta_f1": th_f1,
-            "theta_budget": th_b,
-        }
+    for suffix, cols in (("", slice(None)), (" (edge-only)", slice(-n_edge, None))):
+        for name, base_clf in models.items():
+            clf = clone(base_clf)
+            clf.fit(X_tr[:, cols], y_tr)
+            val_w = clf.predict_proba(X_va[:, cols])[:, 1]
+            test_w = clf.predict_proba(X_te[:, cols])[:, 1]
+            results[name + suffix] = evaluate_flow_level(
+                val_w, y_va, val_ids, test_w, y_te, test_ids, val_hours, test_hours, alert_budget
+            )
     return results
 
 
@@ -1777,12 +1839,19 @@ def run_multiseed_benchmark(
     neural_names = ["Proposed GCN", "Graph-Free MLP", "GAT", "E-GraphSAGE"]
     y_val_np = torch.cat([d.flow_y for d in val_list]).numpy()
     y_test_np = torch.cat([d.flow_y for d in test_list]).numpy()
+    val_ids, test_ids = _flow_ids(snapshots["val"]), _flow_ids(snapshots["test"])
+    y_test_flow = collapse_to_flows(y_test_np, y_test_np, test_ids)[1]
+    logger.info(
+        "Flow-level scoring: test has %d unique flows (%d malicious) from %d window edges (%d malicious)",
+        len(y_test_flow), int(y_test_flow.sum()), len(y_test_np), int(y_test_np.sum()),
+    )
 
     for s_idx, s in enumerate(seeds):
         logger.info("Multi-seed run %d/%d (seed=%d)...", s_idx + 1, len(seeds), s)
 
         tab_res = fit_and_eval_tabular_baselines(
-            train_list, val_list, test_list, val_hours, test_hours, cfg.alert_budget_per_hour, s
+            train_list, val_list, test_list, val_hours, test_hours, cfg.alert_budget_per_hour, s,
+            val_ids, test_ids,
         )
         for mname, res in tab_res.items():
             m_f1 = res["f1_calibrated"]
@@ -1796,6 +1865,7 @@ def run_multiseed_benchmark(
                     "model": mname,
                     **{f"f1cal_{k}": v for k, v in m_f1.items()},
                     **{f"budget_{k}": v for k, v in m_bd.items()},
+                    **{f"winlevel_{k}": v for k, v in res["window_level"].items()},
                 }
             )
 
@@ -1804,9 +1874,11 @@ def run_multiseed_benchmark(
             net = train_neural_model(net, train_list, val_list, cfg, device, seed=s)
             val_p, _ = predict_neural_probs(net, val_list, device, cfg.batch_windows)
             test_p, _ = predict_neural_probs(net, test_list, device, cfg.batch_windows)
-            th_f1, th_b = calibrate_thresholds(val_p, y_val_np, val_hours, cfg.alert_budget_per_hour)
-            m_f1 = compute_classification_metrics(y_test_np, test_p, th_f1, test_hours)
-            m_bd = compute_classification_metrics(y_test_np, test_p, th_b, test_hours)
+            res = evaluate_flow_level(
+                val_p, y_val_np, val_ids, test_p, y_test_np, test_ids, val_hours, test_hours, cfg.alert_budget_per_hour
+            )
+            m_f1, m_bd, test_p = res["f1_calibrated"], res["budget_calibrated"], res["test_probs"]
+            th_f1, th_b = res["theta_f1"], res["theta_budget"]
             model_seed_f1[mname].append(m_f1["f1"])
             model_seed_prauc[mname].append(m_f1["pr_auc"])
             last_probs_by_model[mname] = test_p
@@ -1816,6 +1888,7 @@ def run_multiseed_benchmark(
                     "model": mname,
                     **{f"f1cal_{k}": v for k, v in m_f1.items()},
                     **{f"budget_{k}": v for k, v in m_bd.items()},
+                    **{f"winlevel_{k}": v for k, v in res["window_level"].items()},
                 }
             )
             if mname == "Proposed GCN" and m_f1["f1"] > best_gcn_f1:
@@ -1846,6 +1919,8 @@ def run_multiseed_benchmark(
         "budget_fpr_pct",
         "budget_alerts_per_hr",
         "budget_false_alerts_per_hr",
+        "winlevel_f1",
+        "winlevel_pr_auc",
     ]
     for mname in df_seeds["model"].unique():
         sub = df_seeds[df_seeds["model"] == mname]
@@ -1900,7 +1975,7 @@ def run_multiseed_benchmark(
     extras = {
         "df_per_seed": df_seeds,
         "last_probs_by_model": last_probs_by_model,
-        "y_test": y_test_np,
+        "y_test": y_test_flow,
         "best_gcn": best_gcn_artifact,
     }
     return df_summary, df_wilcoxon, extras
@@ -1909,6 +1984,31 @@ def run_multiseed_benchmark(
 # ==============================================================================
 # ABLATION STUDIES (ARCHITECTURE, FEATURES, & WINDOW LENGTH)
 # ==============================================================================
+
+
+def _run_ablation_variant(
+    variant: str,
+    model_fn: Any,
+    data: Dict[str, List[WindowGraphData]],
+    ids: Dict[str, np.ndarray],
+    hours: Dict[str, float],
+    loss_t: str,
+    seed: int,
+    cfg: PipelineConfig,
+    device: torch.device,
+    single_thread: bool,
+) -> Dict[str, Any]:
+    """Train and evaluate one ablation variant for one seed (self-contained, so it can run in a worker)."""
+    if single_thread:
+        torch.set_num_threads(1)
+    set_global_seed(seed)  # seed before construction so weight init is reproducible and order-independent
+    trained = train_neural_model(model_fn(), data["train"], data["val"], cfg, device, seed=seed, loss_type=loss_t)
+    vp, yv = predict_neural_probs(trained, data["val"], device, cfg.batch_windows)
+    tp, yt = predict_neural_probs(trained, data["test"], device, cfg.batch_windows)
+    res = evaluate_flow_level(
+        vp, yv, ids["val"], tp, yt, ids["test"], hours["val"], hours["test"], cfg.alert_budget_per_hour
+    )
+    return {"variant": variant, "seed": seed, **res["f1_calibrated"]}
 
 
 def run_ablation_suite(
@@ -1923,99 +2023,50 @@ def run_ablation_suite(
     cfg: PipelineConfig,
     device: torch.device,
     logger: logging.Logger,
-) -> pd.DataFrame:
-    """Run architectural, feature, loss, and window-length ablations."""
-    logger.info("Running ablation suite...")
-    val_hours = _snapshots_duration_hours(snapshots["val"])
-    test_hours = _snapshots_duration_hours(snapshots["test"])
+) -> Tuple[pd.DataFrame, pd.DataFrame]:
+    """Run architectural, feature, loss, and window-length ablations over all seeds.
+
+    Returns (summary, per_seed). Deltas and Wilcoxon p-values are paired by seed against the full model.
+    """
+    seeds = ([cfg.seed] + [100 + i for i in range(max(0, cfg.n_seeds - 1))])[: cfg.n_seeds]
+    logger.info("Running ablation suite (%d seeds, %d jobs)...", len(seeds), cfg.jobs)
     node_dim = scaled_data["train"][0].x.size(1)
     edge_dim = scaled_data["train"][0].flow_edge_attr.size(1)
-    y_val_np = torch.cat([d.flow_y for d in scaled_data["val"]]).numpy()
-    y_test_np = torch.cat([d.flow_y for d in scaled_data["test"]]).numpy()
 
-    rows: List[Dict[str, Any]] = []
-
-    def _eval_variant(variant_name: str, model: nn.Module, data_dict: Dict[str, List[WindowGraphData]], loss_t: str = "weighted_ce", vh: float = val_hours, th: float = test_hours) -> Dict[str, Any]:
-        yv = torch.cat([d.flow_y for d in data_dict["val"]]).numpy()
-        yt = torch.cat([d.flow_y for d in data_dict["test"]]).numpy()
-        trained = train_neural_model(model, data_dict["train"], data_dict["val"], cfg, device, seed=cfg.seed, loss_type=loss_t)
-        vp, _ = predict_neural_probs(trained, data_dict["val"], device, cfg.batch_windows)
-        tp, _ = predict_neural_probs(trained, data_dict["test"], device, cfg.batch_windows)
-        tf1, _ = calibrate_thresholds(vp, yv, vh, cfg.alert_budget_per_hour)
-        m = compute_classification_metrics(yt, tp, tf1, th)
-        return {"variant": variant_name, **m}
-
-    # 1) Full model reference
-    full_res = _eval_variant(
-        "Full GCN (2L, residual)",
-        NetFlowEdgeGCN(node_dim, edge_dim, cfg.hidden_dim, 2, cfg.dropout, use_residual_self=True),
-        scaled_data,
-    )
-    ref_f1 = full_res["f1"]
-    rows.append(full_res)
-
-    # 2) Without residual self-path
-    rows.append(
-        _eval_variant(
-            "GCN without residual self-path",
-            NetFlowEdgeGCN(node_dim, edge_dim, cfg.hidden_dim, 2, cfg.dropout, use_residual_self=False),
-            scaled_data,
+    def _gcn(num_layers: int = 2, residual: bool = cfg.use_residual_self, use_edge_attr: bool = True) -> Any:
+        return lambda: NetFlowEdgeGCN(
+            node_dim, edge_dim, cfg.hidden_dim, num_layers, cfg.dropout,
+            use_residual_self=residual, use_edge_attr=use_edge_attr,
         )
-    )
 
-    # 3) Without graph structure (graph-free MLP)
-    rows.append(
-        _eval_variant(
-            "- graph structure (MLP only)",
-            GraphFreeMLP(node_dim, edge_dim, cfg.hidden_dim, cfg.dropout),
-            scaled_data,
+    def _meta(snaps: Dict[str, List[WindowSnapshot]]) -> Tuple[Dict[str, np.ndarray], Dict[str, float]]:
+        return (
+            {k: _flow_ids(snaps[k]) for k in ("val", "test")},
+            {k: _snapshots_duration_hours(snaps[k]) for k in ("val", "test")},
         )
-    )
 
-    # 4) Without lateral-movement features
+    base_meta = _meta(snapshots)
     _, _, no_lm_data = fit_and_apply_scalers(snapshots, mask_lm_features=True, mask_edge_attr_in_head=False)
-    rows.append(
-        _eval_variant(
-            "- lateral-movement features",
-            NetFlowEdgeGCN(node_dim, edge_dim, cfg.hidden_dim, 2, cfg.dropout, use_residual_self=cfg.use_residual_self),
-            no_lm_data,
-        )
-    )
+    full_name = "Full GCN (2L, residual)"
+    variants: List[Tuple[Any, ...]] = [
+        (full_name, _gcn(residual=True), scaled_data, *base_meta, "weighted_ce"),
+        ("GCN without residual self-path", _gcn(residual=False), scaled_data, *base_meta, "weighted_ce"),
+        (
+            "- graph structure (MLP only)",
+            lambda: GraphFreeMLP(node_dim, edge_dim, cfg.hidden_dim, cfg.dropout),
+            scaled_data, *base_meta, "weighted_ce",
+        ),
+        ("- lateral-movement features", _gcn(), no_lm_data, *base_meta, "weighted_ce"),
+        ("- edge features in head", _gcn(use_edge_attr=False), scaled_data, *base_meta, "weighted_ce"),
+        ("1 GCN layer(s)", _gcn(num_layers=1), scaled_data, *base_meta, "weighted_ce"),
+        ("3 GCN layer(s)", _gcn(num_layers=3), scaled_data, *base_meta, "weighted_ce"),
+        ("Focal loss (gamma=2.0)", _gcn(), scaled_data, *base_meta, "focal"),
+    ]
 
-    # 5) Without edge features in classification head
-    rows.append(
-        _eval_variant(
-            "- edge features in head",
-            NetFlowEdgeGCN(
-                node_dim, edge_dim, cfg.hidden_dim, 2, cfg.dropout,
-                use_residual_self=cfg.use_residual_self, use_edge_attr=False
-            ),
-            scaled_data,
-        )
-    )
-
-    # 6) 1 GCN layer & 3 GCN layers
-    for nl in (1, 3):
-        rows.append(
-            _eval_variant(
-                f"{nl} GCN layer(s)",
-                NetFlowEdgeGCN(node_dim, edge_dim, cfg.hidden_dim, nl, cfg.dropout, use_residual_self=cfg.use_residual_self),
-                scaled_data,
-            )
-        )
-
-    # 7) Focal loss
-    rows.append(
-        _eval_variant(
-            "Focal loss (gamma=2.0)",
-            NetFlowEdgeGCN(node_dim, edge_dim, cfg.hidden_dim, 2, cfg.dropout, use_residual_self=cfg.use_residual_self),
-            scaled_data,
-            loss_t="focal",
-        )
-    )
-
-    # 8) Window length sweep (30, 60, 120, 300 s, stride = delta / 6)
+    # Window length sweep (30, 120, 300 s, stride = delta / 6); the full model is the 60 s point
     for delta in (30.0, 60.0, 120.0, 300.0):
+        if delta == cfg.window_sec and delta / 6.0 == cfg.stride_sec:
+            continue
         w_cfg = PipelineConfig(**{**asdict(cfg), "window_sec": delta, "stride_sec": delta / 6.0, "buffer_sec": delta})
         w_snaps = build_sliding_window_snapshots(
             df, w_cfg, role_map, ext_nodes, t_train_end, t_val_end, t_max, logger, max_windows_per_split=600
@@ -2023,21 +2074,32 @@ def run_ablation_suite(
         if not w_snaps["train"] or not w_snaps["val"] or not w_snaps["test"]:
             continue
         _, _, w_data = fit_and_apply_scalers(w_snaps)
-        vh_w = _snapshots_duration_hours(w_snaps["val"])
-        th_w = _snapshots_duration_hours(w_snaps["test"])
-        rows.append(
-            _eval_variant(
-                f"Window delta={int(delta)}s (s={int(delta/6)}s)",
-                NetFlowEdgeGCN(node_dim, edge_dim, cfg.hidden_dim, 2, cfg.dropout, use_residual_self=cfg.use_residual_self),
-                w_data,
-                vh=vh_w,
-                th=th_w,
-            )
-        )
+        variants.append((f"Window delta={int(delta)}s (s={int(delta/6)}s)", _gcn(), w_data, *_meta(w_snaps), "weighted_ce"))
 
-    df_abl = pd.DataFrame(rows)
-    df_abl["delta_f1_vs_full"] = df_abl["f1"] - ref_f1
-    return df_abl
+    df_seeds = pd.DataFrame(
+        Parallel(n_jobs=cfg.jobs)(
+            delayed(_run_ablation_variant)(*v, sd, cfg, device, cfg.jobs > 1) for sd in seeds for v in variants
+        )
+    )
+
+    ref = df_seeds[df_seeds["variant"] == full_name].set_index("seed")["f1"]
+    rows: List[Dict[str, Any]] = []
+    for v in variants:
+        sub = df_seeds[df_seeds["variant"] == v[0]].set_index("seed")
+        diff = (sub["f1"] - ref).values
+        testable = len(diff) >= 2 and bool(np.any(np.abs(diff) > 1e-12))
+        rows.append(
+            {
+                "variant": v[0],
+                "n_seeds": len(sub),
+                **{c: float(sub[c].mean()) for c in ("precision", "recall", "f1", "pr_auc", "mcc", "fpr_pct", "false_alerts_per_hr")},
+                "f1_std": float(sub["f1"].std(ddof=1)) if len(sub) > 1 else 0.0,
+                "delta_f1_vs_full": float(diff.mean()),
+                "seeds_better_than_full": f"{int(np.sum(diff > 1e-12))}/{len(diff)}",
+                "p_value_vs_full": float(wilcoxon(diff, zero_method="wilcox").pvalue) if testable else 1.0,
+            }
+        )
+    return pd.DataFrame(rows), df_seeds
 
 
 # ==============================================================================
@@ -2087,6 +2149,8 @@ def run_loao_generalization(
     )
     full_vp, full_vy = predict_neural_probs(full_gcn, scaled_data["val"], device, cfg.batch_windows)
     full_tp, _ = predict_neural_probs(full_gcn, scaled_data["test"], device, cfg.batch_windows)
+    test_ids = _flow_ids(snapshots["test"])
+    full_vp, full_vy = collapse_to_flows(full_vp, full_vy, _flow_ids(snapshots["val"]))
     full_th, _ = calibrate_thresholds(full_vp, full_vy, val_hours, cfg.alert_budget_per_hour)
 
     rows: List[Dict[str, Any]] = []
@@ -2113,13 +2177,14 @@ def run_loao_generalization(
         )
         wo_vp, wo_vy = predict_neural_probs(model_wo, data_wo["val"], device, cfg.batch_windows)
         wo_tp, _ = predict_neural_probs(model_wo, scaled_data["test"], device, cfg.batch_windows)
+        wo_vp, wo_vy = collapse_to_flows(wo_vp, wo_vy, _flow_ids(snaps_wo["val"]))
         wo_th, _ = calibrate_thresholds(wo_vp, wo_vy, _snapshots_duration_hours(snaps_wo["val"]), cfg.alert_budget_per_hour)
 
         # Evaluate specifically on Benign + held-out attack `atk` in test edges
         eval_mask = (test_attacks == "Benign") | (test_attacks == atk)
-        y_sub = (test_attacks[eval_mask] == atk).astype(np.int64)
-        p_seen = full_tp[eval_mask]
-        p_unseen = wo_tp[eval_mask]
+        y_edge = (test_attacks[eval_mask] == atk).astype(np.int64)
+        p_seen, y_sub = collapse_to_flows(full_tp[eval_mask], y_edge, test_ids[eval_mask])
+        p_unseen, _ = collapse_to_flows(wo_tp[eval_mask], y_edge, test_ids[eval_mask])
 
         rec_seen = float(np.mean(p_seen[y_sub == 1] >= full_th))
         rec_unseen = float(np.mean(p_unseen[y_sub == 1] >= wo_th))
@@ -2129,7 +2194,7 @@ def run_loao_generalization(
         rows.append(
             {
                 "held_out_attack": atk,
-                "test_attack_edges": int(np.sum(y_sub == 1)),
+                "test_attack_flows": int(np.sum(y_sub == 1)),
                 "seen_recall": rec_seen,
                 "unseen_recall": rec_unseen,
                 "recall_drop": rec_seen - rec_unseen,
@@ -2332,6 +2397,8 @@ def run_adversarial_robustness(
         seed=cfg.seed,
     )
     vp_c, vy_c = predict_neural_probs(clean_gcn, scaled_data["val"], device, cfg.batch_windows)
+    val_ids = _flow_ids(snapshots["val"])
+    vp_c, vy_c = collapse_to_flows(vp_c, vy_c, val_ids)
     th_clean, _ = calibrate_thresholds(vp_c, vy_c, val_hours, cfg.alert_budget_per_hour)
 
     # Adversarially augmented GCN: augment training segment only with mixed evasion
@@ -2378,6 +2445,7 @@ def run_adversarial_robustness(
         seed=cfg.seed,
     )
     vp_a, vy_a = predict_neural_probs(aug_gcn, scaled_data["val"], device, cfg.batch_windows)
+    vp_a, vy_a = collapse_to_flows(vp_a, vy_a, val_ids)
     th_aug, _ = calibrate_thresholds(vp_a, vy_a, val_hours, cfg.alert_budget_per_hour)
 
     strategies = ["clean", "burst_frag_x3", "port_blend_50", "port_blend_100", "chaff_10", "feature_mimicry", "combined"]
@@ -2390,6 +2458,7 @@ def run_adversarial_robustness(
     for strat in strategies:
         if strat == "clean":
             test_data_ev = scaled_data["test"]
+            ev_ids = _flow_ids(snapshots["test"])
         else:
             df_ev_test = _apply_problem_space_evasion(df_test_only, strat, rng)
             df_merged = pd.concat([df_pre_test, df_ev_test], ignore_index=True).sort_values("timestamp_s", kind="mergesort").reset_index(drop=True)
@@ -2397,6 +2466,7 @@ def run_adversarial_robustness(
                 df_merged, cfg, role_map, ext_nodes, t_train_end, t_val_end, float(df_merged["timestamp_s"].max()), logger, max_windows_per_split=300
             )
             test_data_ev = []
+            ev_ids = _flow_ids(ev_snaps["test"])
             for s in ev_snaps["test"]:
                 xs = node_scaler.transform(np.nan_to_num(s.raw_node_features, nan=0.0)).astype(np.float32)
                 es = edge_scaler.transform(np.nan_to_num(s.raw_edge_features, nan=0.0)).astype(np.float32)
@@ -2419,6 +2489,8 @@ def run_adversarial_robustness(
 
         tp_c, yt_ev = predict_neural_probs(clean_gcn, test_data_ev, device, cfg.batch_windows)
         tp_a, _ = predict_neural_probs(aug_gcn, test_data_ev, device, cfg.batch_windows)
+        tp_a, _ = collapse_to_flows(tp_a, yt_ev, ev_ids)
+        tp_c, yt_ev = collapse_to_flows(tp_c, yt_ev, ev_ids)
         m_c = compute_classification_metrics(yt_ev, tp_c, th_clean, test_hours)
         m_a = compute_classification_metrics(yt_ev, tp_a, th_aug, test_hours)
 
@@ -2491,6 +2563,7 @@ def run_drift_simulation(
         seed=cfg.seed,
     )
     vp, vy = predict_neural_probs(model, scaled_data["val"], device, cfg.batch_windows)
+    vp, vy = collapse_to_flows(vp, vy, _flow_ids(snapshots["val"]))
     th_init, _ = calibrate_thresholds(vp, vy, val_hours, cfg.alert_budget_per_hour)
 
     # Calibration rejected benign alert count a_0 (scaled to 1 hour)
@@ -2568,6 +2641,8 @@ def run_drift_simulation(
     # D1 Binomial test & D2 PSI in adaptation period
     adapt_data = [test_data_d[i] for i in adapt_idx]
     adapt_probs, adapt_y = predict_neural_probs(model, adapt_data, device, cfg.batch_windows)
+    adapt_ids = _flow_ids([test_snaps_d[i] for i in adapt_idx])
+    adapt_probs, adapt_y = collapse_to_flows(adapt_probs, adapt_y, adapt_ids)
     adapt_hours = max(_snapshots_duration_hours([test_snaps_d[i] for i in adapt_idx]), 0.1)
     a_h_raw = int(np.sum((adapt_probs >= th_init) & (adapt_y == 0)))
     a_h_hr = int(round(a_h_raw / adapt_hours))
@@ -2587,7 +2662,10 @@ def run_drift_simulation(
     pre_data = [test_data_d[i] for i in pre_idx]
     eval_data = [test_data_d[i] for i in eval_idx]
     pre_p, pre_y = predict_neural_probs(model, pre_data, device, cfg.batch_windows)
-    eval_p_no, eval_y = predict_neural_probs(model, eval_data, device, cfg.batch_windows)
+    eval_w_no, eval_w_y = predict_neural_probs(model, eval_data, device, cfg.batch_windows)
+    eval_ids = _flow_ids([test_snaps_d[i] for i in eval_idx])
+    pre_p, pre_y = collapse_to_flows(pre_p, pre_y, _flow_ids([test_snaps_d[i] for i in pre_idx]))
+    eval_p_no, eval_y = collapse_to_flows(eval_w_no, eval_w_y, eval_ids)
 
     m_pre = compute_classification_metrics(pre_y, pre_p, th_init, _snapshots_duration_hours([test_snaps_d[i] for i in pre_idx]))
     m_post_no = compute_classification_metrics(eval_y, eval_p_no, th_init, _snapshots_duration_hours([test_snaps_d[i] for i in eval_idx]))
@@ -2625,8 +2703,13 @@ def run_drift_simulation(
         seed=cfg.seed,
     )
     rv_p, rv_y = predict_neural_probs(retrained, retrain_val, device, cfg.batch_windows)
+    # Validation and adaptation windows index different frames, so offset one to keep flow ids distinct
+    base_val_ids = _flow_ids(snapshots["val"])
+    held_ids = _flow_ids([test_snaps_d[i] for i in adapt_idx[split_cut:]]) + int(base_val_ids.max()) + 1
+    rv_p, rv_y = collapse_to_flows(rv_p, rv_y, np.concatenate([base_val_ids, held_ids]))
     th_new, _ = calibrate_thresholds(rv_p, rv_y, val_hours, cfg.alert_budget_per_hour)
     eval_p_ret, _ = predict_neural_probs(retrained, eval_data, device, cfg.batch_windows)
+    eval_p_ret, _ = collapse_to_flows(eval_p_ret, eval_w_y, eval_ids)
     m_post_ret = compute_classification_metrics(eval_y, eval_p_ret, th_new, _snapshots_duration_hours([test_snaps_d[i] for i in eval_idx]))
 
     return pd.DataFrame(
@@ -2955,6 +3038,12 @@ def write_output_readme(
 - **Model**: `{cfg.num_layers}-layer GCN`, `hidden_dim={cfg.hidden_dim}`, `residual_self={cfg.use_residual_self}`, `loss={cfg.loss_type}`
 - **Seeds evaluated**: `{cfg.n_seeds}`
 
+## Evaluation Protocol
+- Every flow is scored **once**, with its peak score over the overlapping windows that contain it (thresholds are calibrated the same way). `winlevel_*` columns keep the older per-window counting for comparison.
+- Random Forest and gradient boosting receive the same host + edge features as the graph-free MLP. `(edge-only)` rows are the older edge-feature-only versions.
+- Ablations are averaged over all seeds and paired by seed against the full model.
+- Seeds share one chronological split, so spread and p-values reflect training randomness, not variation across data.
+
 ## Usage
 ```bash
 python lateral_movement_gcn_advanced.py --nrows 50000 --n-seeds 10
@@ -2975,7 +3064,7 @@ python lateral_movement_gcn_advanced.py --synthetic --n-seeds 10
 ## Generated Artifacts
 - `model_comparison_summary.csv` & `model_comparison_per_seed.csv`: Multi-seed results (F1-calibrated & alert-budget-calibrated).
 - `wilcoxon_tests.csv`: Paired Wilcoxon signed-rank p-values and effect sizes.
-- `ablations.csv`: Feature, layer-count, loss, residual-path, and window-length ablations.
+- `ablations.csv` & `ablations_per_seed.csv`: Feature, layer-count, loss, residual-path, and window-length ablations.
 - `loao_generalization.csv`: Leave-one-attack-type-out unseen recall & PR-AUC.
 - `scalability_benchmark.csv`: Latency, throughput, memory, and scaling exponent `beta`.
 - `adversarial_robustness.csv`: Clean vs. adversarially augmented GCN under evasion.
@@ -3014,6 +3103,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> PipelineConfig:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--n-seeds", type=int, default=10)
     parser.add_argument("--force-cpu", action="store_true")
+    parser.add_argument("--jobs", type=int, default=1, help="Parallel worker processes for multi-seed ablations")
     parser.add_argument("--max-scale-nodes", type=int, default=50000)
     parser.add_argument("--skip-ablations", action="store_true")
     parser.add_argument("--skip-loao", action="store_true")
@@ -3041,6 +3131,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> PipelineConfig:
         seed=args.seed,
         n_seeds=args.n_seeds,
         force_cpu=args.force_cpu,
+        jobs=max(1, args.jobs),
         max_scale_nodes=args.max_scale_nodes,
         run_ablations=not args.skip_ablations,
         run_loao=not args.skip_loao,
@@ -3086,10 +3177,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     # 2. Ablations
     df_abl = pd.DataFrame()
     if cfg.run_ablations:
-        df_abl = run_ablation_suite(
+        df_abl, df_abl_seeds = run_ablation_suite(
             df_proc, snapshots, scaled_data, role_map, ext_nodes, t_train_end, t_val_end, t_max, cfg, device, logger
         )
         df_abl.to_csv(out_dir / "ablations.csv", index=False)
+        df_abl_seeds.to_csv(out_dir / "ablations_per_seed.csv", index=False)
 
     # 3. Leave-One-Attack-Type-Out
     df_loao = pd.DataFrame()
