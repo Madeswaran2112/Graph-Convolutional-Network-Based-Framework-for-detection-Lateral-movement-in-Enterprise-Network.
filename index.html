@@ -212,22 +212,22 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
 <main class="wrap">
 
   <header class="hero">
-    <span class="eyebrow"><span class="dot"></span> Live demo · Graph Convolutional Network</span>
+    <span class="eyebrow"><span class="dot"></span> Interactive demo · Graph Convolutional Network</span>
     <h1>Watch a hacker move. <span>Watch the system catch him.</span></h1>
     <p>One computer gets hacked. Then the attacker quietly jumps to the next computer, then a file server, then the main server. That jumping is <strong>lateral movement</strong> — and this project detects it by reading the <strong>pattern of connections</strong>, not just one connection.</p>
     <div class="chips">
       <span class="chip">Attack path <b class="mono">WS07 → WS09 → FS1 → DC1</b></span>
       <span class="chip">Input <b>NetFlow</b></span>
       <span class="chip">Model <b>2-layer GCN</b></span>
-      <span class="chip">F1-score <b>0.838</b></span>
+      <span class="chip">F1-score <b>0.900</b> (synthetic test)</span>
     </div>
   </header>
 
   <div class="card demo" id="demo">
     <div class="demo-head">
       <div>
-        <h2>Company network — live</h2>
-        <p>Pick an attack scenario, then press <b>Start Attack</b>. Each hop is one jump by the attacker.</p>
+        <h2>Company network — simulation</h2>
+        <p>Pick an attack scenario, then press <b>Start Attack</b>. Each hop is one jump by the attacker. This is a <b>scripted illustration</b>: the risk scores and verdicts are not live model output.</p>
       </div>
       <span class="chip mono" id="clock">T+0s · monitoring</span>
     </div>
@@ -304,10 +304,10 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
     <div class="live">
       <div class="panel">
         <div class="panel-head">
-          <h3>Live NetFlow stream</h3>
+          <h3>Simulated NetFlow stream</h3>
           <span class="count" id="flowCount">0 flows analysed</span>
         </div>
-        <table class="flow-table" aria-label="Live NetFlow records with model verdicts">
+        <table class="flow-table" aria-label="Simulated NetFlow records with illustrative verdicts">
           <thead><tr><th>Time</th><th>Source → Destination</th><th>Port</th><th>Bytes</th><th>Verdict</th></tr></thead>
           <tbody id="flowBody"></tbody>
         </table>
@@ -332,7 +332,7 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
       <div class="room"><span class="n">ROOM 3</span><h3>Thief goes deeper</h3><p>Next stop: the file server FS1, where company documents live.</p></div>
       <div class="room last"><span class="n">MANAGER'S ROOM</span><h3>The real target</h3><p>Finally DC1, the domain controller — it controls every account. This room-to-room movement is <b>lateral movement</b>.</p></div>
     </div>
-    <p class="note">The hard part: the thief uses normal admin tools (RDP, SMB, SSH), so <b>one single connection looks innocent</b>. Only the chain reveals him. That is exactly what a graph model can see.</p>
+    <p class="note">The hard part: the thief uses normal admin tools (RDP, SMB, SSH), so <b>one single connection looks innocent</b>. Only the chain reveals him. That is the idea behind using a graph model.</p>
   </section>
 
   <section>
@@ -341,27 +341,41 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
     <div class="flow">
       <div class="room"><span class="n">STEP 1</span><h3>NetFlow data</h3><p>Only the summary of each connection: who talked to whom, which port, how much data, when. Message content is never read.</p></div>
       <div class="room"><span class="n">STEP 2</span><h3>Build a graph</h3><p>60 seconds of traffic becomes a map. Computer = node. Connection = edge. Features are added: admin port? new pair? chain depth?</p></div>
-      <div class="room"><span class="n">STEP 3</span><h3>2-layer GCN reads it</h3><p>The Graph Convolutional Network looks at each connection <i>plus its neighbours</i> — so it sees the whole chain, not one hop.</p></div>
+      <div class="room"><span class="n">STEP 3</span><h3>2-layer GCN reads it</h3><p>The Graph Convolutional Network looks at each connection <i>plus its neighbours</i> — so it can use the context around each hop.</p></div>
       <div class="room"><span class="n">STEP 4</span><h3>Verdict + alert</h3><p>Every connection is labelled benign or malicious. Malicious ones raise an alert for the SOC analyst, with reasons.</p></div>
     </div>
   </section>
 
   <section>
     <h2>Results</h2>
-    <p class="lead">Tested on a synthetic enterprise network: 18 hosts, 7,298 flows, 118 attack flows (1.6%), across 5 attack types — single-hop, multi-hop, credential reuse, low-and-slow, and fan-out scan.</p>
+    <p class="lead">Average of 10 training runs on a synthetic enterprise network: 7,332 flows, 132 of them attacks (1.8%), across 5 attack types. The test part has 1,437 flows and only 30 attacks, so small gaps between models are not reliable.</p>
     <div class="stats">
-      <div class="stat"><div class="v">0.838</div><div class="k">F1-score</div><p>Overall detection quality of the GCN.</p></div>
-      <div class="stat"><div class="v">0.978</div><div class="k">Precision</div><p>When it says "attack", it is almost always right.</p></div>
-      <div class="stat"><div class="v">0.733</div><div class="k">Recall</div><p>Share of real attack flows it catches.</p></div>
-      <div class="stat"><div class="v">1.2<span style="font-size:1.1rem"> ms</span></div><div class="k">Per window</div><p>Fast enough for real-time monitoring. False positives: just 0.012%.</p></div>
+      <div class="stat"><div class="v">0.900</div><div class="k">F1-score</div><p>Overall detection quality of the GCN.</p></div>
+      <div class="stat"><div class="v">1.000</div><div class="k">Precision</div><p>No false alarms on this test set.</p></div>
+      <div class="stat"><div class="v">0.820</div><div class="k">Recall</div><p>Share of attack flows it catches. It misses about 18%.</p></div>
+      <div class="stat"><div class="v">1.000</div><div class="k">PR-AUC</div><p>It ranks attacks above normal traffic almost perfectly. The misses come mostly from a strict alert cutoff.</p></div>
     </div>
 
     <div class="bars" style="margin-top:14px">
-      <h3>Why a graph? Same data, three models (F1-score)</h3>
-      <div class="bar-row"><span><b>GCN (this project)</b></span><div class="bar"><i style="width:83.8%;background:var(--accent)"></i></div><span class="mono"><b>0.838</b></span></div>
-      <div class="bar-row"><span>MLP</span><div class="bar"><i style="width:32%;background:var(--muted)"></i></div><span class="mono">0.320</span></div>
-      <div class="bar-row"><span>Random Forest</span><div class="bar"><i style="width:31.8%;background:var(--muted)"></i></div><span class="mono">0.318</span></div>
-      <p class="note">Random Forest and MLP judge each connection alone — and one hop looks normal. The GCN judges the connection <b>inside its neighbourhood</b>, so the chain stands out. That gap is the whole point of the project.</p>
+      <h3>Does the graph help? Synthetic lateral movement (F1-score)</h3>
+      <div class="bar-row"><span>E-GraphSAGE</span><div class="bar"><i style="width:98.9%;background:var(--muted)"></i></div><span class="mono">0.989</span></div>
+      <div class="bar-row"><span>GAT</span><div class="bar"><i style="width:97.0%;background:var(--muted)"></i></div><span class="mono">0.970</span></div>
+      <div class="bar-row"><span>HistGB</span><div class="bar"><i style="width:96.4%;background:var(--muted)"></i></div><span class="mono">0.964</span></div>
+      <div class="bar-row"><span>Random Forest</span><div class="bar"><i style="width:93.4%;background:var(--muted)"></i></div><span class="mono">0.934</span></div>
+      <div class="bar-row"><span>MLP (no graph)</span><div class="bar"><i style="width:91.7%;background:var(--muted)"></i></div><span class="mono">0.917</span></div>
+      <div class="bar-row"><span><b>GCN (this project)</b></span><div class="bar"><i style="width:90.0%;background:var(--accent)"></i></div><span class="mono"><b>0.900</b></span></div>
+      <p class="note">Every model gets the same host and connection features. Here the GCN has the lowest F1, and there is no clear evidence that its graph layers help.</p>
+    </div>
+
+    <div class="bars" style="margin-top:14px">
+      <h3>Real traffic: NF-UNSW-NB15-v3, 20,000 flows (F1-score)</h3>
+      <div class="bar-row"><span>E-GraphSAGE</span><div class="bar"><i style="width:98.8%;background:var(--muted)"></i></div><span class="mono">0.988</span></div>
+      <div class="bar-row"><span>Random Forest</span><div class="bar"><i style="width:96.9%;background:var(--muted)"></i></div><span class="mono">0.969</span></div>
+      <div class="bar-row"><span><b>GCN (this project)</b></span><div class="bar"><i style="width:95.1%;background:var(--accent)"></i></div><span class="mono"><b>0.951</b></span></div>
+      <div class="bar-row"><span>HistGB</span><div class="bar"><i style="width:94.4%;background:var(--muted)"></i></div><span class="mono">0.944</span></div>
+      <div class="bar-row"><span>GAT</span><div class="bar"><i style="width:92.9%;background:var(--muted)"></i></div><span class="mono">0.929</span></div>
+      <div class="bar-row"><span>MLP (no graph)</span><div class="bar"><i style="width:90.5%;background:var(--muted)"></i></div><span class="mono">0.905</span></div>
+      <p class="note">Here the graph does help: the GCN beats the MLP in all 10 runs, but it does not beat Random Forest. This dataset has general attacks, not lateral movement. <b>E-GraphSAGE</b>, another graph model, scores highest on both datasets, so the <b>kind</b> of graph model matters.</p>
     </div>
   </section>
 
@@ -369,7 +383,7 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
     <h2>Say it in 30 seconds</h2>
     <p class="lead">The viva version — one breath, no jargon pile-up.</p>
     <div class="script">
-      <blockquote>"Attackers rarely break straight into the main server. They enter one computer and <b>move sideways</b> through the network — that is lateral movement. Each single connection looks normal because they use admin tools, so my system converts <b>NetFlow traffic into a graph</b> every 60 seconds and uses a <b>2-layer Graph Convolutional Network</b> to judge each connection with its neighbours' context. On our test network it reached an <b>F1-score of 0.838</b> with almost no false alarms, and it runs in <b>1.2 milliseconds</b> per window, so it works in real time."</blockquote>
+      <blockquote>"Attackers rarely break straight into the main server. They enter one computer and <b>move sideways</b> through the network — that is lateral movement. Each single connection looks normal because they use admin tools, so my system converts <b>NetFlow traffic into a graph</b> every 60 seconds and uses a <b>2-layer Graph Convolutional Network</b> to judge each connection with its neighbours' context. On our synthetic test network it reached an <b>F1-score of 0.900</b> with no false alarms, but it missed about 18% of attacks. When we compared six models fairly, <b>E-GraphSAGE</b>, another graph model, did best, so our main finding is that graphs can help, but it depends on the data and the type of graph model."</blockquote>
     </div>
 
     <details>
@@ -382,11 +396,11 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
     </details>
     <details>
       <summary>Why a GCN specifically?</summary>
-      <p>Because the data <b>is</b> a graph: hosts and their connections. A GCN passes information between neighbouring nodes, so a connection's score includes context like "this host was just reached by a suspicious hop" — exactly the chain signal we need.</p>
+      <p>Because the data <b>is</b> a graph: hosts and their connections. A GCN passes information between neighbouring nodes, so a connection's score includes context like "this host was just reached by a suspicious hop" — the chain signal we want to use. In our tests this helped on real traffic but not clearly on the synthetic network, and E-GraphSAGE, which also passes connection details between nodes, did better.</p>
     </details>
     <details>
       <summary>What are the limitations?</summary>
-      <p>Testing used a synthetic network, so real-world traffic noise may change performance. Very slow, low-volume attacks are also the hardest to catch. The honest next step is validation on a real enterprise dataset.</p>
+      <p>The lateral movement test uses one synthetic network with only 30 test attacks. The real dataset has no lateral movement, and all its attacks come from four addresses that send no normal traffic, which may make it easier. Attack types missing from training are harder to catch: in a single run, the model caught none of the 4 low-and-slow test flows when that type was left out. The next steps are more synthetic networks and a harder real dataset.</p>
     </details>
   </section>
 
@@ -427,28 +441,28 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
   </div>
   <div class="slide">
     <span class="kicker">Our solution · Step 3–4</span>
-    <h2>The GCN reads the whole chain.</h2>
+    <h2>The GCN adds neighbour context.</h2>
     <ul>
       <li>A <b>2-layer Graph Convolutional Network</b> judges each connection together with its neighbours.</li>
       <li>Malicious connections raise an <b>alert with reasons</b> for the SOC analyst.</li>
     </ul>
   </div>
   <div class="slide">
-    <span class="kicker">Live demo</span>
+    <span class="kicker">Demo</span>
     <h2>Now watch it happen.</h2>
-    <p>Exit presentation mode and press <b>Start Attack</b>. Try all <b>5 scenarios</b> — single-hop, multi-hop, credential reuse, low-and-slow, fan-out scan — and watch the live flow table and alert list.</p>
-    <div><button class="primary" id="presDemo" style="min-height:56px;padding:0 28px;font-size:1.05rem">▶ Go to the live demo</button></div>
+    <p>Exit presentation mode and press <b>Start Attack</b>. Try all <b>5 scenarios</b> — single-hop, multi-hop, credential reuse, low-and-slow, fan-out scan — and watch the flow table and alert list.</p>
+    <div><button class="primary" id="presDemo" style="min-height:56px;padding:0 28px;font-size:1.05rem">▶ Go to the demo</button></div>
   </div>
   <div class="slide">
     <span class="kicker">Results</span>
-    <h2>It works — fast, with almost no false alarms.</h2>
+    <h2>No false alarms, but it misses about 18% of attacks.</h2>
     <div class="nums">
-      <div class="num"><div class="v">0.838</div><div class="k">F1-score</div></div>
-      <div class="num"><div class="v">0.978</div><div class="k">Precision</div></div>
-      <div class="num"><div class="v">0.733</div><div class="k">Recall</div></div>
-      <div class="num"><div class="v">1.2 ms</div><div class="k">Per window</div></div>
+      <div class="num"><div class="v">0.900</div><div class="k">F1-score</div></div>
+      <div class="num"><div class="v">1.000</div><div class="k">Precision</div></div>
+      <div class="num"><div class="v">0.820</div><div class="k">Recall</div></div>
+      <div class="num"><div class="v">1.000</div><div class="k">PR-AUC</div></div>
     </div>
-    <p style="margin-top:18px">Random Forest and MLP scored only <b>0.32</b> — they judge one connection alone. The graph sees the chain. That is the whole point.</p>
+    <p style="margin-top:18px">Synthetic test, average of 10 runs. With the same features, Random Forest scored <b>0.934</b>, the MLP <b>0.917</b> and E-GraphSAGE <b>0.989</b>. Graphs can help, but the type of graph model matters.</p>
   </div>
 
   <div class="pres-nav">
@@ -504,7 +518,7 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
                ['Chain depth 1','First hop. Suspicion is rising, not yet an alert.']]},
      {edge:'e-hop2',to:'FS1',time:'T+31s',risk:78,verdict:'bad',
       title:'Hop 2 — WS09 → FS1',
-      text:'Minutes later WS09 reaches into the file server over SMB. The GCN now sees a chain forming — this is where single-connection detectors fail.',
+      text:'Minutes later WS09 reaches into the file server over SMB. A chain is now forming, and neighbour context is meant to help here.',
       flow:{src:'WS09',dst:'FS1',port:'445 SMB',bytes:'96 KB'},
       alert:{sev:'warn',title:'Lateral chain forming',desc:'WS07 → WS09 → FS1. A just-reached host is reaching further.'},
       reasons:[['Admin port','SMB (445) from a workstation that never uses it.'],
@@ -542,7 +556,7 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
     ]},
    {id:'S4',name:'Low-and-slow',desc:'Tiny hops, hours apart, to hide',
     path:'WS12 → WS09 → FS1',start:'WS12',
-    info:'The patient attacker: very small connections, hours apart, so no single window looks busy. The graph still remembers the chain across windows.',
+    info:'The patient attacker: very small connections, hours apart, so no single window looks busy. The model remembers which pairs have talked before, but it only follows chains inside one 60-second window, so this type is hard to catch.',
     hops:[
      {edge:'e-ws12-ws09',to:'WS09',time:'T+2h',risk:52,verdict:'warn',
       title:'Hop 1 — WS12 → WS09 (2 hours later)',
@@ -553,16 +567,16 @@ footer{margin-top:40px;color:var(--muted);font-size:.88rem;text-align:center}
                ['Never-seen pair','WS12 and WS09 have no history together.']]},
      {edge:'e-hop2',to:'FS1',time:'T+5h',risk:83,verdict:'bad',
       title:'ALERT — WS09 → FS1 (3 hours later)',
-      text:'Three hours on, WS09 quietly touches the file server. Slow, small — but it completes a chain the graph has been holding across windows.',
+      text:'Three hours on, WS09 quietly touches the file server. The two hops are hours apart, so the model cannot link them as one chain. It has to rely on the new pair and the admin port.',
       flow:{src:'WS09',dst:'FS1',port:'445 SMB',bytes:'3 KB'},
-      alert:{sev:'crit',title:'Low-and-slow chain detected',desc:'WS12 → WS09 → FS1 over 5 hours. Slowness did not hide the chain.'},
-      reasons:[['Chain across windows','Hops hours apart still form one chain in the graph.'],
-               ['Chain depth 2','A quietly-reached host reaching the file server.'],
-               ['Pattern, not volume','Bytes were tiny; the structure was the signal.']]}
+      alert:{sev:'crit',title:'Suspicious new connection',desc:'WS09 → FS1 over SMB. An analyst would link it to WS12 → WS09.'},
+      reasons:[['Never-seen pair','WS09 has not used the file server before.'],
+               ['Admin port','SMB (445) from a workstation.'],
+               ['Low volume','Only 3 KB, so volume-based alarms stay silent.']]}
     ]},
    {id:'S5',name:'Fan-out scan',desc:'One host probing many hosts',
     path:'WS07 → WS09, WS12, MAIL, FS1',start:'WS07',
-    info:'Before attacking, the hacker maps the network: one host touching many hosts in seconds. That fan-out shape is impossible to miss in a graph.',
+    info:'Before attacking, the hacker maps the network: one host touching many hosts in seconds. That fan-out shape stands out in a graph.',
     hops:[
      {edge:'e-hop1',to:'WS09',time:'T+5s',risk:58,verdict:'warn',
       title:'Probe 1 — WS07 → WS09',
