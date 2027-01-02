@@ -118,7 +118,8 @@ flowchart LR
 ├── .gitignore
 ├── requirements.txt
 ├── README.md
-├── app.py                             # 6-tab Streamlit SOC dashboard (chunked streaming)
+├── app.py                             # 7-tab Streamlit SOC dashboard (chunked streaming)
+├── live_replay.py                     # Timed replay of held-out flows for the dashboard
 ├── lateral_movement_gcn_advanced.py   # Main CLI training, benchmark, and evaluation suite
 ├── EdgeLvlGCNClassifier.py            # Earlier standalone edge-level GCN prototype
 ├── GCNtraining2.py                    # Earlier node-level GCN prototype
@@ -232,6 +233,9 @@ Open http://localhost:8501 in your browser.
 4. **Ablations, LOAO & Scale:** Component/window ablations, unseen-attack recall, and CPU latency/memory scaling.
 5. **Evasion & Drift:** Clean vs. adversarially augmented GCN F1 and Algorithm-3 drift recovery.
 6. **Incidents & Reports:** Chronological incident path explorer with feature z-deviations, normalized GCN neighbour weights, and downloadable JSON/CSV reports.
+7. **Live Replay:** Plays recorded, labelled flows at their original timing (or 10×, 60×, 300×) and scores the last 60 seconds of traffic every 10 seconds.
+
+> **Live Replay is not live capture.** It plays only the held-out test period of the data the selected checkpoint was trained on, and each score uses only flows that have already arrived. Features come from the training code, so scores match the batch pipeline. Two simplifications: a flow arrives at its recorded start time, whereas a real NetFlow exporter sends it when the flow ends; and a flow is rescored while it stays in the window, so a few alerts come up to a minute late. Starting just before the first attack skips earlier benign traffic, so quote the numbers under [Results](#results) instead.
 
 ---
 

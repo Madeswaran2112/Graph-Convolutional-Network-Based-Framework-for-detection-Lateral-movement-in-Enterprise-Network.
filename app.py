@@ -5,7 +5,7 @@ Features:
 - Real GCN inference via cached gcn_lateral_movement_checkpoint.pt (no hardcoded metrics).
 - Chunked CSV streaming (PyArrow / Pandas chunksize) supporting local files up to 6+ GB
   without loading entire files into RAM, plus smaller-file uploader and synthetic testbed.
-- Interactive 6-tab dark SOC dashboard covering live telemetry, PyVis topology, 10-seed
+- Interactive 7-tab dark SOC dashboard covering live telemetry, timed replay, PyVis topology, 10-seed
   benchmarks & Wilcoxon tests, ablations/LOAO/scalability, adversarial robustness & drift,
   and explained multi-hop incidents with downloadable reports.
 """
@@ -58,6 +58,7 @@ if str(APP_DIR) not in sys.path:
     sys.path.insert(0, str(APP_DIR))
 
 import lateral_movement_gcn_advanced as lm  # noqa: E402
+import live_replay as replay  # noqa: E402
 
 
 # ==============================================================================
@@ -1083,6 +1084,153 @@ def run_streaming_gcn_inference(
 
 
 # ==============================================================================
+# LIVE REPLAY TAB
+# ==============================================================================
+
+REPLAY_SPEEDS = {"1× (original timing)": 1, "10×": 10, "60×": 60, "300×": 300}
+
+
+@st.cache_resource(show_spinner="Loading the held-out flows for replay...", max_entries=2)
+def get_replay_dataset(ckpt_path: str, _cfg: lm.PipelineConfig) -> replay.ReplayDataset:
+    return replay.load_replay_dataset(_cfg, APP_DIR)
+
+
+def _clock(seconds: float) -> str:
+    s = max(0, int(seconds))
+    return f"{s // 3600:d}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def render_live_replay_tab(ckpt_bundle: Optional[Dict[str, Any]], threshold: float) -> None:
+    st.subheader("⏱️ Live Replay of Recorded Flows")
+    st.info(
+        "**This is a replay, not live capture.** Recorded, labelled flows arrive with their original gaps, "
+        "and the GCN scores the last 60 seconds of traffic every 10 seconds. Only the held-out test period is "
+        "played, so the model was not trained on these flows."
+    )
+    if ckpt_bundle is None:
+        st.warning("Select a bundle with a checkpoint in the sidebar to use the replay.")
+        return
+    try:
+        dataset = get_replay_dataset(ckpt_bundle["ckpt_path"], ckpt_bundle["cfg"])
+    except (FileNotFoundError, ValueError) as exc:
+        st.error(f"Replay data unavailable: {exc}")
+        return
+
+    engine: Optional[replay.ReplayEngine] = st.session_state.get("replay_engine")
+    if engine is not None and engine.bundle["ckpt_path"] != ckpt_bundle["ckpt_path"]:
+        engine = None  # the sidebar now points at a different model
+        st.session_state.pop("replay_engine", None)
+
+    c_start, c_speed, c_play, c_reset = st.columns([3, 3, 1.5, 1.5], vertical_alignment="bottom")
+    start_choice = c_start.selectbox(
+        "Start from",
+        ["Just before the first attack", "Beginning of the test period"],
+        disabled=engine is not None,
+        help="Reset the replay to change this.",
+        key="replay_start",
+    )
+    speed_label = c_speed.selectbox("Speed", list(REPLAY_SPEEDS), key="replay_speed")
+    playing = engine is not None and engine.playing
+    finished = engine is not None and engine.finished
+    play_text = "⏸ Pause" if playing else ("▶ Start" if engine is None else "▶ Resume")
+    if c_play.button(play_text, key="replay_play", type="primary", disabled=finished, width="stretch"):
+        if engine is None:
+            stride = max(ckpt_bundle["cfg"].stride_sec, 0.5)
+            start = dataset.start_before_first_attack(stride) if start_choice.startswith("Just") else None
+            engine = replay.ReplayEngine(dataset, ckpt_bundle, threshold, start)
+            st.session_state["replay_engine"] = engine
+        if playing:
+            engine.pause()
+        else:
+            engine.play()
+        st.rerun()
+    if c_reset.button("↺ Reset", key="replay_reset", disabled=engine is None, width="stretch"):
+        st.session_state.pop("replay_engine", None)
+        st.rerun()
+
+    if engine is None:
+        st.caption(f"Ready: {dataset.source}. Press **Start** to begin.")
+        return
+    if engine.threshold != float(threshold):
+        st.warning(f"This replay uses cutoff {engine.threshold:.4f}. Reset it to apply the new sidebar cutoff.")
+
+    # Refresh only this panel, once a second, and only while playing
+    panel = st.fragment(render_replay_panel, run_every=1.0 if playing else None)
+    panel(engine, REPLAY_SPEEDS[speed_label])
+
+
+def render_replay_panel(engine: replay.ReplayEngine, speed: int) -> None:
+    was_playing = engine.playing
+    engine.sync(speed)
+    if was_playing and engine.finished:
+        st.rerun()  # full rerun, to stop the timer and update the buttons
+
+    s = engine.stats()
+    state = "✅ Finished" if engine.finished else ("🔴 Replaying" if engine.playing else "⏸ Paused")
+    st.caption(
+        f"{state} | {engine.dataset.source} | cutoff **{engine.threshold:.4f}** | "
+        f"last window scored in **{engine.last_tick_ms:.0f} ms**"
+    )
+    total = max(engine.t_end - engine.start, 1e-9)
+    st.progress(min(1.0, (engine.now - engine.start) / total))
+
+    m1, m2, m3 = st.columns(3)
+    m4, m5 = st.columns(2)
+    m1.metric("Replay Time", _clock(engine.now - engine.start), f"of {_clock(total)}", delta_color="off", delta_arrow="off")
+    m2.metric("Flows Arrived", f"{s['arrived']:,}", f"{s['scored']:,} scored", delta_color="off", delta_arrow="off")
+    m3.metric("Alerts", f"{s['alerts']:,}")
+    m4.metric("Attack Flows Caught", f"{s['caught']:,} of {s['attacks']:,}")
+    m5.metric("False Alarms", f"{s['false_alarms']:,}")
+
+    recent = engine.recent(600.0)
+    fig = go.Figure()
+    for label, name, color, symbol in ((0, "Benign", "#48CAE4", "circle"), (1, "Attack (true label)", "#FF3D00", "diamond")):
+        part = recent[recent["label"] == label]
+        fig.add_trace(
+            go.Scatter(
+                x=(part["timestamp_s"] - engine.now) / 60.0,
+                y=part["score"],
+                mode="markers",
+                name=name,
+                marker=dict(color=color, symbol=symbol, size=7 if label == 0 else 10, opacity=0.75),
+                text=part["src_ip"] + " → " + part["dst_ip"] + ":" + part["dst_port"].astype(str),
+                hovertemplate="%{text}<br>score %{y:.3f}<extra></extra>",
+            )
+        )
+    fig.add_hline(y=engine.threshold, line_dash="dash", line_color="#FFC107", annotation_text="Alert cutoff")
+    fig.update_layout(title="Flow Scores, Last 10 Minutes of Replay Time", height=340, uirevision="replay", **DARK_PLOT_LAYOUT)
+    fig.update_xaxes(title="Minutes before now", range=[-10, 0.2])
+    fig.update_yaxes(title="GCN score", range=[-0.03, 1.05])
+    st.plotly_chart(fig, width="stretch", key="replay_chart")
+
+    st.markdown("**Latest alerts**")
+    alerts = engine.alerts()
+    if alerts.empty:
+        st.caption("No alerts yet.")
+        return
+    shown = alerts.head(100)
+    st.dataframe(
+        pd.DataFrame(
+            {
+                "Alert at": [_clock(t - engine.start) for t in shown["alerted_at"]],
+                "Source": shown["src_ip"].values,
+                "Destination": shown["dst_ip"].values,
+                "Port": shown["dst_port"].values,
+                "Score": shown["score"].round(4).values,
+                "Delay (s)": shown["delay_s"].round(1).values,
+                "Result": np.where(shown["label"] == 1, "Real attack", "False alarm"),
+                "Attack type": shown["attack_type"].values,
+            }
+        ),
+        width="stretch",
+        height=300,
+        hide_index=True,
+    )
+    if len(alerts) > len(shown):
+        st.caption(f"Showing the latest {len(shown)} of {len(alerts):,} alerts.")
+
+
+# ==============================================================================
 # DASHBOARD UI
 # ==============================================================================
 
@@ -1258,7 +1406,7 @@ def main() -> None:
     # ==========================================
     # TABS
     # ==========================================
-    tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs(
+    tab1, tab2, tab3, tab4, tab5, tab6, tab7 = st.tabs(
         [
             "📡 Live GCN Inference",
             "🕸️ Attack Path Graph",
@@ -1266,6 +1414,7 @@ def main() -> None:
             "🧪 Ablations, LOAO & Scale",
             "🛡️ Evasion & Drift",
             "🔍 Incidents & Reports",
+            "⏱️ Live Replay",
         ]
     )
 
@@ -1694,6 +1843,10 @@ def main() -> None:
         for col, (fname, content, mime) in zip(dl_cols, downloads):
             if content and content.strip() not in ("", "{}", "[]"):
                 col.download_button(f"⬇️ {fname}", data=content.encode("utf-8"), file_name=fname, mime=mime, width="stretch")
+
+    # --- TAB 7: LIVE REPLAY ---
+    with tab7:
+        render_live_replay_tab(ckpt_bundle, active_threshold)
 
 
 if __name__ == "__main__":
